@@ -8,7 +8,7 @@ import { acceptHMRUpdate, defineStore } from 'pinia'
 
 import useIndexedDbValue from '/@/composables/storage/useIndexedDbValue'
 import apis from '/@/lib/apis'
-import { deleteToken } from '/@/lib/notification/notification'
+import { logoutNotifications } from '/@/lib/notification/notification'
 import { telemetry } from '/@/lib/telemetry'
 import { wsListener } from '/@/lib/websocket'
 import { convertToRefsStore } from '/@/store/utils/convertToRefsStore'
@@ -59,6 +59,8 @@ const useMeStorePinia = defineStore('domain/me', () => {
 
         // 401 ならリトライせずにすぐ終了する（ループを止める）
         if (status === 401) {
+          logoutNotifications()
+
           if (riseAuthError) {
             router.push('/login')
           }
@@ -80,7 +82,7 @@ const useMeStorePinia = defineStore('domain/me', () => {
   }: { allSession?: boolean } = {}) => {
     state.detail = undefined
     await apis.logout(undefined, allSession)
-    deleteToken()
+    logoutNotifications()
   }
 
   const onUserUpdated = (userId: UserId) => {

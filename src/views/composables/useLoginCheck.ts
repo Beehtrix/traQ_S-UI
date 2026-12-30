@@ -1,6 +1,7 @@
 import { onActivated, onBeforeMount, ref } from 'vue'
 
 import { createSingleflight } from '/@/lib/basic/async'
+import { startNotificationSession } from '/@/lib/notification/notification'
 import { setupWebSocket } from '/@/lib/websocket'
 import router, { RouteName } from '/@/router'
 import { useMeStore } from '/@/store/domain/me'
@@ -9,7 +10,7 @@ import { useMeStore } from '/@/store/domain/me'
  * ログイン状態かを確認し、ログインしていなかった場合はログイン画面へ遷移する
  */
 const performLoginCheck = createSingleflight(
-  async (fetchMe: () => Promise<object | undefined>) => {
+  async (fetchMe: () => Promise<{ id: string } | undefined>) => {
     const res = await fetchMe()
     if (!res) {
       router.replace({
@@ -18,6 +19,8 @@ const performLoginCheck = createSingleflight(
       })
       throw new Error('Login required')
     }
+
+    startNotificationSession(res.id)
   }
 )
 
