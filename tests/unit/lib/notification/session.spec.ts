@@ -4,6 +4,7 @@ import {
   deviceRegistration,
   logoutNotifications,
   notificationPermission,
+  prepareNotificationLogout,
   startNotificationSession,
   stopNotificationSession
 } from '/@/lib/notification/notification'
@@ -14,13 +15,12 @@ const mocks = vi.hoisted(() => ({
   addToast: vi.fn(() => 7),
   deleteToast: vi.fn(),
   worker: vi.fn<() => Promise<object>>(),
-  getSubscription:
-    vi.fn<
-      () => Promise<{
-        endpoint: string
-        unsubscribe: () => Promise<boolean>
-      } | null>
-    >(),
+  getSubscription: vi.fn<
+    () => Promise<{
+      endpoint: string
+      unsubscribe: () => Promise<boolean>
+    } | null>
+  >(),
   token: vi.fn(async () => 'token'),
   register:
     vi.fn<
@@ -385,5 +385,95 @@ describe('notification session', () => {
       { signal: expect.any(AbortSignal) }
     )
     expect(deviceRegistration.state.value).toBe('registered')
+  })
+
+  it('取得中に別タブが購読を更新したら古いトークンを送らず、新しい購読も解除しない', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const token = Promise.withResolvers<string>()
+    mocks.token.mockReturnValueOnce(token.promise)
+    startNotificationSession('first')
+    await flushPromises()
+    expect(mocks.token).toHaveBeenCalledOnce()
+
+    const unsubscribe = vi.fn(async () => true)
+    mocks.getSubscription.mockResolvedValue({ endpoint: 'second', unsubscribe })
+    token.resolve('stale')
+    await flushPromises()
+    expect(mocks.register).not.toHaveBeenCalled()
+    expect(deviceRegistration.state.value).toBe('failed')
+
+    logoutNotifications()
+    await flushPromises()
+    expect(unsubscribe).not.toHaveBeenCalled()
+    expect(mocks.remove).not.toHaveBeenCalled()
+  })
+
+  it('初回購読の作成後に確認したトークンを登録する', async () => {
+    mocks.getSubscription
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce(null)
+    mocks.token
+      .mockResolvedValueOnce('initial')
+      .mockResolvedValueOnce('confirmed')
+    startNotificationSession('user')
+    await flushPromises()
+
+    expect(mocks.register).toHaveBeenCalledExactlyOnceWith(
+      { token: 'confirmed' },
+      { signal: expect.any(AbortSignal) }
+    )
+  })
+
+  it('初回ログイン確認の 401 で前回起動時の購読を解除する', async () => {
+    const onUnauthorized = prepareNotificationLogout()
+    onUnauthorized()
+    await flushPromises()
+    expect(mocks.remove).toHaveBeenCalledOnce()
+  })
+
+  it('ログイン確認中に別タブが更新した購読を 401 で解除しない', async () => {
+    const onUnauthorized = prepareNotificationLogout()
+    await flushPromises()
+
+    const unsubscribe = vi.fn(async () => true)
+    mocks.getSubscription.mockResolvedValue({ endpoint: 'second', unsubscribe })
+    onUnauthorized()
+    await flushPromises()
+
+    expect(mocks.remove).not.toHaveBeenCalled()
+    expect(unsubscribe).not.toHaveBeenCalled()
+  })
+
+  it('古いログイン確認の 401 で新しいセッションを停止しない', async () => {
+    const onUnauthorized = prepareNotificationLogout()
+    startNotificationSession('user')
+    await flushPromises()
+    onUnauthorized()
+    await flushPromises()
+
+    expect(mocks.remove).not.toHaveBeenCalled()
+    expect(deviceRegistration.state.value).toBe('registered')
+  })
+
+  it('許可待ちでログアウトすると歓迎通知を表示しない', async () => {
+    const permission = Promise.withResolvers<string>()
+    const notification = {
+      permission: 'default',
+      requestPermission: () => permission.promise
+    }
+    vi.stubGlobal('Notification', notification)
+    const showNotification = vi.fn()
+    Object.assign(navigator.serviceWorker, {
+      ready: Promise.resolve({ showNotification })
+    })
+
+    startNotificationSession('user')
+    logoutNotifications()
+    notification.permission = 'granted'
+    permission.resolve('granted')
+    await flushPromises()
+
+    expect(showNotification).not.toHaveBeenCalled()
+    expect(mocks.register).not.toHaveBeenCalled()
   })
 })

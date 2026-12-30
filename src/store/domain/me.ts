@@ -8,7 +8,10 @@ import { acceptHMRUpdate, defineStore } from 'pinia'
 
 import useIndexedDbValue from '/@/composables/storage/useIndexedDbValue'
 import apis from '/@/lib/apis'
-import { logoutNotifications } from '/@/lib/notification/notification'
+import {
+  logoutNotifications,
+  prepareNotificationLogout
+} from '/@/lib/notification/notification'
 import { telemetry } from '/@/lib/telemetry'
 import { wsListener } from '/@/lib/websocket'
 import { convertToRefsStore } from '/@/store/utils/convertToRefsStore'
@@ -37,6 +40,8 @@ const useMeStorePinia = defineStore('domain/me', () => {
     const retryMaxCount = 10
 
     for (let i = 0; i < retryMaxCount; i++) {
+      const onUnauthorized = prepareNotificationLogout()
+
       try {
         const { data } = await apis.getMe()
         state.detail = data
@@ -59,7 +64,7 @@ const useMeStorePinia = defineStore('domain/me', () => {
 
         // 401 ならリトライせずにすぐ終了する（ループを止める）
         if (status === 401) {
-          logoutNotifications()
+          onUnauthorized()
 
           if (riseAuthError) {
             router.push('/login')

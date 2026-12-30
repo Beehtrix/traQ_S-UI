@@ -26,7 +26,8 @@ vi.mock('/@/lib/websocket', () => ({
 }))
 
 vi.mock('/@/lib/notification/notification', () => ({
-  logoutNotifications: vi.fn()
+  logoutNotifications: vi.fn(),
+  prepareNotificationLogout: () => vi.fn()
 }))
 
 vi.mock('/@/components/Authenticate/AuthenticateMainView.vue', () => ({

@@ -1,3 +1,5 @@
+import { computed, shallowRef } from 'vue'
+
 import { isAxiosError } from 'axios'
 
 import apis from '/@/lib/apis'
@@ -27,6 +29,7 @@ const createNotificationArguments = createNotificationArgumentsCreator(
 
 const notify = async (
   options: Partial<FirebasePayloadData>,
+  signal: AbortSignal,
   withoutInput = false
 ) => {
   const [notificationTitle, notificationOptions] = createNotificationArguments(
@@ -36,6 +39,8 @@ const notify = async (
 
   if (navigator.serviceWorker) {
     const regist = await navigator.serviceWorker.ready
+    if (signal.aborted) return null
+
     // mac SafariだとshowNotificationが存在しない
     if (regist.showNotification) {
       return regist.showNotification(notificationTitle, notificationOptions)
@@ -47,14 +52,14 @@ const notify = async (
   return null
 }
 
-let sessionUserId: string | undefined
-let permissionToastId: number | undefined
-
 const firebase = createFirebaseMessaging(async payload => {
   const data = payload.data as FirebasePayloadData | undefined
   if (!data) return
 
-  const notification = await notify(data)
+  const session = activeSession.value
+  if (!session) return
+
+  const notification = await notify(data, session.signal)
   if (!notification) return
 
   notification.onclick = (_event: Event) => {
@@ -86,126 +91,171 @@ const firebase = createFirebaseMessaging(async payload => {
 
 export const notificationPermission = createNotificationPermission()
 
-export const deviceRegistration = createDeviceRegistration(
-  () => isIOSApp(window) || window.Notification?.permission === 'granted',
-  async signal => {
-    if (isIOSApp(window)) {
-      return window.iOSToken === 'No Token' ? '' : window.iOSToken
-    }
+const captureSubscription = () => {
+  if (!isIOSApp(window) && canUseServiceWorker && window.traQConfig.firebase) {
+    return firebase.captureSubscription()
+  }
+}
 
-    const registration = await getServiceWorkerRegistration()
-    signal.throwIfAborted()
+const createNotificationSession = (userId: string) => {
+  const controller = new AbortController()
+  const { signal } = controller
+  const messaging = firebase.createSession(captureSubscription())
+  let permissionToastId: number | undefined
 
-    return firebase.acquireToken(registration, signal)
-  },
-  async (token, signal) => {
-    try {
-      await apis.registerFCMDevice({ token }, { signal })
-    } catch (error) {
-      // 前ユーザーに紐づいたトークンで通知を受け続けるのを防ぐ
-      if (
-        !signal.aborted &&
-        !isIOSApp(window) &&
-        isAxiosError(error) &&
-        error.response?.status === 400
-      ) {
-        const removal = firebase.revokeToken()
-        firebase.unsubscribe()
-        await removal
-        return 'renew' as const
+  const deviceRegistration = createDeviceRegistration(
+    () => isIOSApp(window) || window.Notification?.permission === 'granted',
+    async signal => {
+      if (isIOSApp(window)) {
+        return window.iOSToken === 'No Token' ? '' : window.iOSToken
       }
 
-      throw error
+      const registration = await getServiceWorkerRegistration()
+      signal.throwIfAborted()
+
+      return messaging.acquireToken(registration, signal)
+    },
+    async (token, signal) => {
+      try {
+        await apis.registerFCMDevice({ token }, { signal })
+      } catch (error) {
+        // 前ユーザーに紐づいたトークンで通知を受け続けるのを防ぐ
+        if (
+          !signal.aborted &&
+          !isIOSApp(window) &&
+          isAxiosError(error) &&
+          error.response?.status === 400
+        ) {
+          await messaging.stop({ revoke: true })
+
+          return 'renew' as const
+        }
+
+        throw error
+      }
+    },
+    notificationPermission.refresh
+  )
+
+  const dismissPermissionToast = () => {
+    if (permissionToastId === undefined) return
+
+    useToastStore().deleteToast(permissionToastId)
+    permissionToastId = undefined
+  }
+
+  const onPermissionChange = () => {
+    const permission = notificationPermission.permission.value
+    if (permission !== 'default') dismissPermissionToast()
+
+    if (
+      permission === 'granted' &&
+      canUseServiceWorker &&
+      window.traQConfig.firebase
+    ) {
+      deviceRegistration.start()
+    } else {
+      deviceRegistration.stop()
     }
-  },
-  notificationPermission.refresh
-)
+  }
 
-const dismissPermissionToast = () => {
-  if (permissionToastId === undefined) return
+  const requestInitialPermission = async () => {
+    await notificationPermission.requestPermission()
 
-  useToastStore().deleteToast(permissionToastId)
-  permissionToastId = undefined
-}
+    if (
+      !signal.aborted &&
+      notificationPermission.permission.value === 'granted'
+    ) {
+      await notify({ title: `ようこそ${appName}へ！！` }, signal, true)
+    }
+  }
 
-const onPermissionChange = () => {
-  const permission = notificationPermission.permission.value
-  if (permission !== 'default') dismissPermissionToast()
+  const start = () => {
+    if (isIOSApp(window)) {
+      deviceRegistration.start()
+      return
+    }
 
-  if (
-    permission === 'granted' &&
-    canUseServiceWorker &&
-    window.traQConfig.firebase
-  ) {
-    deviceRegistration.start()
-  } else {
+    notificationPermission.start(onPermissionChange)
+
+    if (notificationPermission.permission.value === 'default') {
+      // WebKit ではユーザージェスチャーから許可を求める必要がある
+      if (isWebKit() && isPWA()) {
+        const { addToast } = useToastStore()
+
+        permissionToastId = addToast({
+          type: 'info',
+          text: '【通知を有効にしてください】\nメッセージ受信時に通知が届くようになります。（クリックで許可）',
+          timeout: Infinity,
+          onClick: () => {
+            dismissPermissionToast()
+            void requestInitialPermission()
+          }
+        })
+      } else {
+        void requestInitialPermission()
+      }
+    }
+  }
+
+  const stop = (revoke: boolean) => {
+    controller.abort()
+    notificationPermission.stop()
+    dismissPermissionToast()
     deviceRegistration.stop()
+
+    return messaging.stop({ revoke })
   }
+
+  return { userId, signal, deviceRegistration, start, stop }
 }
 
-const requestInitialPermission = async () => {
-  await notificationPermission.requestPermission()
+const activeSession = shallowRef<ReturnType<typeof createNotificationSession>>()
 
-  if (notificationPermission.permission.value === 'granted') {
-    await notify({ title: `ようこそ${appName}へ！！` }, true)
-  }
+export const deviceRegistration = {
+  state: computed(
+    () => activeSession.value?.deviceRegistration.state.value ?? 'idle'
+  ),
+  retry: () => activeSession.value?.deviceRegistration.retry()
+}
+
+const reportRemovalFailure = (error: unknown) => {
+  // eslint-disable-next-line no-console
+  console.warn('[Notification] Subscription removal failed', error)
+}
+
+const endSession = (revoke: boolean) => {
+  const session = activeSession.value
+  activeSession.value = undefined
+  void session?.stop(revoke).catch(reportRemovalFailure)
 }
 
 export const startNotificationSession = (userId: string) => {
-  if (sessionUserId === userId) return
-
-  if (sessionUserId !== undefined) stopNotificationSession()
-  sessionUserId = userId
-
-  if (isIOSApp(window)) {
-    deviceRegistration.start()
-    return
-  }
-
-  if (canUseServiceWorker && window.traQConfig.firebase) {
-    firebase.captureSubscription()
-  }
-
-  notificationPermission.start(onPermissionChange)
-
-  if (notificationPermission.permission.value === 'default') {
-    // WebKit ではユーザージェスチャーから許可を求める必要がある
-    if (isWebKit() && isPWA()) {
-      const { addToast } = useToastStore()
-
-      permissionToastId = addToast({
-        type: 'info',
-        text: '【通知を有効にしてください】\nメッセージ受信時に通知が届くようになります。（クリックで許可）',
-        timeout: Infinity,
-        onClick: () => {
-          dismissPermissionToast()
-          void requestInitialPermission()
-        }
-      })
-    } else {
-      void requestInitialPermission()
-    }
-  }
-}
-
-export const stopNotificationSession = () => {
-  if (sessionUserId === undefined) return
-
-  sessionUserId = undefined
-
-  notificationPermission.stop()
-  dismissPermissionToast()
-  deviceRegistration.stop()
-  firebase.unsubscribe()
-}
-
-export const logoutNotifications = () => {
-  void firebase.revokeToken()?.catch(error => {
-    // eslint-disable-next-line no-console
-    console.warn('[Notification] Token revocation failed', error)
-  })
+  if (activeSession.value?.userId === userId) return
 
   stopNotificationSession()
+  const session = createNotificationSession(userId)
+  activeSession.value = session
+  session.start()
+}
+
+export const stopNotificationSession = () => endSession(false)
+export const logoutNotifications = () => endSession(true)
+
+// 初回のログイン確認が 401 でも、確認開始時の購読だけを解除する
+export const prepareNotificationLogout = () => {
+  const session = activeSession.value
+  const snapshot = session ? undefined : captureSubscription()
+
+  return () => {
+    if (session !== activeSession.value) return
+
+    if (snapshot) {
+      void firebase.revokeSubscription(snapshot).catch(reportRemovalFailure)
+    } else {
+      logoutNotifications()
+    }
+  }
 }
 
 export const removeNotification = async (
